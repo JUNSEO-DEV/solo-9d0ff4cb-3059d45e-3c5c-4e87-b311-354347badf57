@@ -59,7 +59,8 @@ def _session_out(ds: DebugSession) -> DebugSessionOut:
     return DebugSessionOut(
         id=ds.id,
         job_id=ds.job_id,
-        status=ds.status,
+        # Read endpoints show due windows as EXPIRED without writing the row.
+        status=services.effective_status(ds),
         quota_limit=ds.quota_limit,
         quota_used=ds.quota_used,
         quota_remaining=max(0, ds.quota_limit - ds.quota_used),

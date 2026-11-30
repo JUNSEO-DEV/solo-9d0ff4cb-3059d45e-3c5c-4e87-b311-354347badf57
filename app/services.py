@@ -30,24 +30,60 @@ def _is_sqlite(session: Session) -> bool:
     return session.bind.dialect.name == "sqlite"
 
 
-def expire_due_sessions(session: Session, now: datetime | None = None) -> int:
-    """Mark ACTIVE sessions whose deadline has passed as EXPIRED.
+def _view_status(ds: DebugSession, now: datetime) -> str:
+    """Effective status for a read-only response.
 
-    Queued/arriving DEBUG lines afterwards find no ACTIVE session and are
-    rejected (the expired window cannot collect or backfill anything).
+    A window whose ``expires_at`` has passed but whose row still says ACTIVE
+    is presented as EXPIRED *without writing anything*: the list/active
+    endpoints are pure reads and must never block on another transaction's
+    row locks.
     """
-    now = now or utcnow()
-    rows = session.scalars(
-        select(DebugSession).where(DebugSession.status == "ACTIVE")
-    ).all()
-    changed = 0
-    for s in rows:
-        if _as_utc(s.expires_at) <= now:
-            s.status = "EXPIRED"
-            changed += 1
-    if changed:
+    if ds.status == "ACTIVE" and _as_utc(ds.expires_at) <= now:
+        return "EXPIRED"
+    return ds.status
+
+
+def _lock_job_session(
+    session: Session, job_id: str, now: datetime
+) -> DebugSession | None:
+    """Lock the job's current ACTIVE window row, closing it if its deadline passed.
+
+    Returns the locked ACTIVE session, or None when no ACTIVE window exists
+    at the end of the call (never opened, already revoked, or just expired).
+    Only this job's session row is ever touched, so a transaction that holds
+    the lock on job A's row cannot block open/revoke/lookup of job B.
+    PostgreSQL uses ``SELECT ... FOR UPDATE``; on SQLite the whole database
+    write transaction (BEGIN IMMEDIATE) provides equivalent serialization and
+    FOR UPDATE is a no-op.
+    """
+    stmt = select(DebugSession).where(
+        DebugSession.job_id == job_id,
+        DebugSession.status == "ACTIVE",
+    )
+    if not _is_sqlite(session):
+        stmt = stmt.with_for_update()
+    rows = list(session.scalars(stmt).all())
+    if not rows:
+        return None
+    # FOR UPDATE under READ COMMITTED re-evaluates the WHERE against the
+    # latest row version after a lock wait; take whatever row survived.
+    ds = rows[0]
+    if _as_utc(ds.expires_at) <= now:
+        # Lazy expiry inside a write transaction: persist EXPIRED so the
+        # partial unique index frees the job for a fresh window.
+        ds.status = "EXPIRED"
         session.flush()
-    return changed
+        return None
+    return ds
+
+
+def _find_active(session: Session, job_id: str) -> DebugSession | None:
+    return session.scalars(
+        select(DebugSession).where(
+            DebugSession.job_id == job_id,
+            DebugSession.status == "ACTIVE",
+        )
+    ).first()
 
 
 def open_debug(
@@ -57,17 +93,25 @@ def open_debug(
     expires_at: datetime | None = None,
     ttl_seconds: int | None = None,
 ) -> DebugSession:
-    """Open a DEBUG window. Fails (409) if the job already has an ACTIVE one."""
-    now = utcnow()
-    expire_due_sessions(session, now)
+    """Open a DEBUG window for one job.
 
-    existing = session.scalars(
-        select(DebugSession).where(
-            DebugSession.job_id == job_id,
-            DebugSession.status == "ACTIVE",
-        )
-    ).first()
+    The job-scoped row lock serializes concurrent opens against this job
+    only. An expired window is closed in the same transaction so a new one
+    can be opened immediately; concurrent reopens of the same expired window
+    contend on that row and at most one insert wins (the partial unique
+    index is the final backstop -> losers get 409).
+    """
+    now = utcnow()
+    existing = _lock_job_session(session, job_id, now)
+    if existing is None:
+        # The locking SELECT can legitimately return nothing when (a) the job
+        # never had a window, or (b) under READ COMMITTED another waiter
+        # already expired/revoked the row we would have locked, or (c) a
+        # concurrent transaction already inserted the replacement. Re-check
+        # the current committed state before inserting.
+        existing = _find_active(session, job_id)
     if existing is not None:
+        session.rollback()  # release the row lock taken above
         raise ServiceError(
             409,
             f"job {job_id!r} already has ACTIVE debug session "
@@ -76,12 +120,14 @@ def open_debug(
         )
 
     if expires_at is None and ttl_seconds is None:
+        session.rollback()
         raise ServiceError(422, "one of expires_at / ttl_seconds is required")
     if expires_at is not None:
         deadline = _as_utc(expires_at)
     else:
         deadline = now + timedelta(seconds=ttl_seconds)
     if deadline <= now:
+        session.rollback()
         raise ServiceError(422, "expires_at must be in the future")
 
     ds = DebugSession(
@@ -95,7 +141,7 @@ def open_debug(
     try:
         session.commit()
     except IntegrityError:
-        # Concurrent open raced past the SELECT; partial unique index wins.
+        # Concurrent open raced past the row lock; partial unique index wins.
         session.rollback()
         raise ServiceError(
             409,
@@ -106,44 +152,111 @@ def open_debug(
 
 
 def revoke_debug(session: Session, job_id: str, reason: str | None = None) -> DebugSession:
-    """Revoke the ACTIVE window. Queued DEBUG for it becomes void immediately."""
+    """Revoke the job's ACTIVE window. Only this job's rows are locked.
+
+    Race handling: after locating the window to close, re-read its row under
+    the writer lock. If another transaction already replaced it with a new
+    ACTIVE window, the revoke returns 409 and the new window keeps collecting
+    DEBUG untouched.
+    """
     now = utcnow()
-    expire_due_sessions(session, now)
-    ds = session.scalars(
+    candidate = session.scalars(
         select(DebugSession).where(
             DebugSession.job_id == job_id,
             DebugSession.status == "ACTIVE",
         )
     ).first()
-    if ds is None:
+    if candidate is None:
+        session.rollback()
         raise ServiceError(404, f"no ACTIVE debug session for job {job_id!r}")
-    ds.status = "REVOKED"
-    ds.revoke_reason = reason or "manually revoked"
+    candidate_id = candidate.id
+
+    # Re-read the exact row under FOR UPDATE (PG) / inside the write txn
+    # (SQLite) so a concurrent replacement is visible before we write.
+    session.expunge(candidate)
+    if not _is_sqlite(session):
+        locked = session.scalars(
+            select(DebugSession)
+            .where(DebugSession.id == candidate_id)
+            .with_for_update()
+        ).first()
+    else:
+        locked = session.get(DebugSession, candidate_id)
+
+    if locked is None or locked.status != "ACTIVE":
+        # The candidate row disappeared (FOR UPDATE re-evaluated under READ
+        # COMMITTED after a lock wait) or was already closed. Either way the
+        # window we located has been replaced; check whether a newer ACTIVE
+        # window exists before answering.
+        session.rollback()
+        replacement = _find_active(session, job_id)
+        if replacement is not None:
+            raise ServiceError(
+                409,
+                f"session id={candidate_id} was replaced by ACTIVE session "
+                f"id={replacement.id} before revoke was written; new window "
+                "remains ACTIVE",
+            )
+        raise ServiceError(404, f"no ACTIVE debug session for job {job_id!r}")
+
+    if _as_utc(locked.expires_at) <= now:
+        # Deadline crossed between the two reads: close as EXPIRED, nothing
+        # left to revoke.
+        locked.status = "EXPIRED"
+        session.commit()
+        raise ServiceError(
+            404,
+            f"debug session id={locked.id} for job {job_id!r} already expired",
+        )
+
+    locked.status = "REVOKED"
+    locked.revoke_reason = reason or "manually revoked"
     session.commit()
-    session.refresh(ds)
-    return ds
+    session.refresh(locked)
+    return locked
 
 
 def list_sessions(session: Session, job_id: str | None = None) -> list[DebugSession]:
-    expire_due_sessions(session)
+    """List sessions (optionally one job). Strictly read-only.
+
+    Due-but-still-ACTIVE rows carry an effective EXPIRED view status (see
+    ``effective_status``); no UPDATE/COMMIT is issued, so a locked row on any
+    job cannot block this call.
+    """
     stmt = select(DebugSession).order_by(DebugSession.id.desc())
     if job_id:
         stmt = stmt.where(DebugSession.job_id == job_id)
-    rows = session.scalars(stmt).all()
-    session.commit()  # persist any expiry transitions
-    return list(rows)
+    rows = list(session.scalars(stmt).all())
+    session.rollback()  # release the read snapshot; nothing was written
+    return rows
+
+
+def effective_status(ds: DebugSession) -> str:
+    """Status shown by read endpoints: due ACTIVE windows read as EXPIRED.
+
+    The stored row is never modified by a read; this only adjusts what the
+    API serializes.
+    """
+    return _view_status(ds, utcnow())
 
 
 def get_active_session(session: Session, job_id: str) -> DebugSession | None:
-    """Return the ACTIVE session for a job after expiry sweep, or None."""
-    expire_due_sessions(session)
+    """Return the job's genuinely-active window, or None. Read-only.
+
+    A window whose deadline has passed (row still ACTIVE) is treated as
+    absent here, without persisting the transition; write paths and ingestion
+    persist EXPIRED lazily under the job-scoped row lock.
+    """
+    now = utcnow()
     ds = session.scalars(
         select(DebugSession).where(
             DebugSession.job_id == job_id,
             DebugSession.status == "ACTIVE",
         )
     ).first()
-    session.commit()
+    if ds is not None and _as_utc(ds.expires_at) <= now:
+        ds = None
+    session.rollback()
     return ds
 
 
@@ -180,6 +293,10 @@ def _lock_active_session(
     check-then-increment of quota_used is serialized and cannot overshoot.
     SQLite: the whole database is write-locked during a write transaction,
     giving the same serialization (busy_timeout makes contenders wait).
+
+    Returns a tuple (session_or_none, expired): when ``expired`` is True the
+    caller must COMMIT (not roll back) so the lazy EXPIRED transition flushed
+    here is persisted.
     """
     stmt = select(DebugSession).where(
         DebugSession.job_id == job_id,
@@ -189,13 +306,14 @@ def _lock_active_session(
         stmt = stmt.with_for_update()
     ds = session.scalars(stmt).first()
     if ds is None:
-        return None
+        return None, False
     if _as_utc(ds.expires_at) <= now:
-        # Deadline crossed inside this transaction; close it and reject.
+        # Deadline crossed inside this transaction; close it and reject. The
+        # caller commits so the expiry transition is not rolled back.
         ds.status = "EXPIRED"
         session.flush()
-        return None
-    return ds
+        return None, True
+    return ds, False
 
 
 def ingest_one(
@@ -238,9 +356,14 @@ def ingest_one(
             return True, f"{level} stored (no quota charged)", None
 
         # ---- DEBUG path: single serialized transaction ---------------------
-        ds = _lock_active_session(session, job_id, now)
+        ds, just_expired = _lock_active_session(session, job_id, now)
         if ds is None:
-            session.rollback()
+            if just_expired:
+                # Persist the lazy EXPIRED transition flushed above; the DEBUG
+                # line itself is still rejected.
+                session.commit()
+            else:
+                session.rollback()
             return (
                 False,
                 "rejected: no ACTIVE debug session at arrival "
@@ -329,6 +452,8 @@ def query_logs(
             DebugSession.status == "ACTIVE",
         )
     ).first()
+    # A deadline already crossed means no active window, even if the row has
+    # not been lazily persisted as EXPIRED yet. Pure read: nothing is written.
     debug_active = active is not None and _as_utc(active.expires_at) > now
     if include_debug is None:
         include_debug = debug_active
